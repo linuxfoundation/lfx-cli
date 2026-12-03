@@ -65,6 +65,8 @@ if ([string]::IsNullOrEmpty($version)) {
 }
 
 Write-InstallLog "Installing lfx $version for $os/$arch..."
+Write-InstallLog "warning: LFX APIs are provided without any guarantee of contract stability."
+Write-InstallLog "warning: The Linux Foundation may make breaking changes at any time."
 
 $archiveName = "lfx-cli_${os}_${arch}.zip"
 $baseUrl = "https://github.com/$Repo/releases/download/$version"

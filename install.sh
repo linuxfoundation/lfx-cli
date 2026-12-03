@@ -78,6 +78,8 @@ if [ -z "$version" ]; then
 fi
 
 log "Installing lfx ${version} for ${os}/${arch}..."
+log "warning: LFX APIs are provided without any guarantee of contract stability."
+log "warning: The Linux Foundation may make breaking changes at any time."
 
 if [ "$os" = "windows" ]; then
 	archive_ext="zip"
