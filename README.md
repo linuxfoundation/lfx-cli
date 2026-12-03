@@ -5,6 +5,11 @@ Linux Foundation's LFX platform and making authenticated API calls, following
 the same interaction model as the `gh` CLI (`lfx auth login` → `lfx auth
 token`).
 
+> [!WARNING]
+> LFX APIs are provided without any guarantee of contract stability. The
+> Linux Foundation reserves the right to make breaking changes at any time,
+> so the commands in this CLI may change or stop working without notice.
+
 ## Installation
 
 ```bash
