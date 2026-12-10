@@ -37,13 +37,13 @@ const (
 const maxAPIResponseBodyBytes = 64 << 20 // 64 MiB
 
 // apiAllowedMethods enumerates the HTTP methods `lfx api` accepts via
-// --method. PATCH is deliberately excluded: the LFX API, by design,
-// currently includes no PATCH endpoints, favoring PUT with ETag/If-Match
-// concurrency control instead.
+// --method. PATCH is supported for interim wrapper services, though LFX v2
+// APIs generally favor PUT with ETag/If-Match concurrency control.
 var apiAllowedMethods = map[string]bool{
 	http.MethodGet:    true,
 	http.MethodPost:   true,
 	http.MethodPut:    true,
+	http.MethodPatch:  true,
 	http.MethodDelete: true,
 }
 
@@ -67,7 +67,7 @@ func NewAPICommand() *cli.Command {
 			&cli.StringFlag{
 				Name:    apiMethodFlagName,
 				Aliases: []string{"X"},
-				Usage:   "HTTP method: GET, POST, PUT, or DELETE (default: GET, or POST if a body is explicitly supplied)",
+				Usage:   "HTTP method: GET, POST, PUT, PATCH, or DELETE (default: GET, or POST if a body is explicitly supplied)",
 				Value:   http.MethodGet,
 			},
 			&cli.StringSliceFlag{
@@ -77,7 +77,7 @@ func NewAPICommand() *cli.Command {
 			},
 			&cli.StringFlag{
 				Name:  apiInputFlagName,
-				Usage: "Read the request body from a file, or '-' for stdin (Content-Type defaults to application/json for POST/PUT unless overridden with -H)",
+				Usage: "Read the request body from a file, or '-' for stdin (Content-Type defaults to application/json for POST/PUT/PATCH unless overridden with -H)",
 			},
 			&cli.StringSliceFlag{
 				Name:    apiFieldFlagName,
@@ -117,7 +117,7 @@ func runAPI(ctx context.Context, cmd *cli.Command) error {
 		method = http.MethodPost
 	}
 	if !apiAllowedMethods[method] {
-		return fmt.Errorf("invalid --%s %q (must be one of GET, POST, PUT, DELETE)", apiMethodFlagName, method)
+		return fmt.Errorf("invalid --%s %q (must be one of GET, POST, PUT, PATCH, DELETE)", apiMethodFlagName, method)
 	}
 
 	token, baseURL, err := resolveAuthenticatedBaseURL(ctx, cmd)
@@ -155,9 +155,9 @@ func runAPI(ctx context.Context, cmd *cli.Command) error {
 		// values for the same header name the way curl/gh api do.
 		req.Header.Set(strings.TrimSpace(key), strings.TrimSpace(value))
 	}
-	if len(body) > 0 && req.Header.Get("Content-Type") == "" && (method == http.MethodPost || method == http.MethodPut) {
+	if len(body) > 0 && req.Header.Get("Content-Type") == "" && (method == http.MethodPost || method == http.MethodPut || method == http.MethodPatch) {
 		// LFX platform APIs are overwhelmingly JSON, so default to that
-		// for any POST/PUT body unless the caller set Content-Type
+		// for any POST/PUT/PATCH body unless the caller set Content-Type
 		// explicitly (via --field/--raw-field, which already produce
 		// JSON and set this above, or via -H, handled just above).
 		req.Header.Set("Content-Type", "application/json")
