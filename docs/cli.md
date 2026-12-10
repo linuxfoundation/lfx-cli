@@ -118,9 +118,9 @@ Make an authenticated call to an LFX platform API endpoint
 
 **--help, -h**: show help (default: false)
 
-**--input**="": Read the request body from a file, or '-' for stdin (Content-Type defaults to application/json for POST/PUT unless overridden with -H)
+**--input**="": Read the request body from a file, or '-' for stdin (Content-Type defaults to application/json for POST/PUT/PATCH unless overridden with -H)
 
-**--method, -X**="": HTTP method: GET, POST, PUT, or DELETE (default: GET, or POST if a body is explicitly supplied) (default: GET)
+**--method, -X**="": HTTP method: GET, POST, PUT, PATCH, or DELETE (default: GET, or POST if a body is explicitly supplied) (default: GET)
 
 **--query, -q**="": Filter the response body through a gjson expression before output
 
