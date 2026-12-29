@@ -274,13 +274,12 @@ func loginWithDeviceCode(
 // loadDeviceStateForBackend loads the persisted device state and validates
 // it against the current invocation before returning it:
 //
-//   - state.Insecure must match cmd's --insecure-storage flag. state.json is
-//     shared by both the keychain and plain-file credential backends (see
-//     credstore.DeviceState.Insecure), so a mismatch means this invocation's
-//     credentials were saved under a different backend than the one that
-//     last wrote state.json -- trusting it here would silently mix a
-//     refresh token from one backend with IdP/environment metadata written
-//     for the other.
+//   - state.Insecure must match cmd's --insecure-storage flag. Device state
+//     is namespaced per credential backend (see credstore.DeviceState),
+//     but a leftover shared state.json or a tampered file can still
+//     disagree with this invocation -- trusting it here would silently mix
+//     a refresh token from one backend with IdP/environment metadata
+//     written for the other.
 //   - if state.Backend was pinned (non-empty; see
 //     credstore.DeviceState.Backend), it must match cmd's --backend
 //     flag. Unlike Insecure, an unpinned state.Backend ("") can't be
@@ -349,8 +348,8 @@ func insecureStorageUsageHint(insecure bool) string {
 
 // stateMatchesInvocation reports whether state was written by an
 // invocation using the same --insecure-storage and (if pinned)
-// --backend as cmd, i.e. whether it's safe to trust or overwrite
-// state.json for this invocation. See loadDeviceStateForBackend for the
+// --backend as cmd, i.e. whether it's safe to trust this backend's
+// device state for this invocation. See loadDeviceStateForBackend for the
 // same checks used when actually consuming the state.
 func stateMatchesInvocation(state credstore.DeviceState, cmd *cli.Command) bool {
 	if state.Insecure != cmd.Bool(insecureStorageFlagName) {
@@ -386,11 +385,11 @@ func stateMismatchReason(state credstore.DeviceState, cmd *cli.Command) string {
 // prior working credentials before SaveDeviceState is attempted, so a
 // SaveDeviceState failure here logs the user out rather than leaving the
 // previous, still-valid session in place. This is considered acceptable:
-// the failure mode requires state.json's write to fail (e.g. disk full or
-// permissions) immediately after a credentials write succeeded, and the
-// fix -- snapshotting and restoring prior credentials instead of deleting
-// -- adds meaningful complexity for a narrow, easily-recovered case (rerun
-// `lfx auth login`).
+// the failure mode requires the device-state write to fail (e.g. disk
+// full or permissions) immediately after a credentials write succeeded,
+// and the fix -- snapshotting and restoring prior credentials instead of
+// deleting -- adds meaningful complexity for a narrow, easily-recovered
+// case (rerun `lfx auth login`).
 func persistLogin(store credstore.Store, creds credstore.Credentials, state credstore.DeviceState) error {
 	if err := store.SaveCredentials(creds); err != nil {
 		return fmt.Errorf("save credentials: %w", err)
@@ -443,7 +442,7 @@ func newAuthTokenCommand() *cli.Command {
 // one is missing or expired. It also returns the login environment, so
 // callers (e.g. `lfx api`) can compute the environment's compiled-in
 // default audience (see defaultAudienceForEnvironment) themselves, rather
-// than trusting anything persisted in state.json. Both `lfx auth token`
+// than trusting anything persisted in device state. Both `lfx auth token`
 // and `lfx api` share this single code path so their refresh, error, and
 // credential-persistence behavior never drifts apart.
 func resolveAccessToken(ctx context.Context, cmd *cli.Command) (token string, env authEnvironment, err error) {
@@ -514,56 +513,112 @@ func newAuthStatusCommand() *cli.Command {
 		Name:  "status",
 		Usage: "Show the current authentication status",
 		Action: func(_ context.Context, cmd *cli.Command) error {
-			store, creds, found, err := loadStoredCredentials(cmd)
-			if err != nil {
-				return err
-			}
-			if !found {
-				fmt.Println("Not logged in.")
-				return nil
-			}
-
-			state, err := store.LoadDeviceState()
-			if err != nil && !errors.Is(err, credstore.ErrNotFound) {
-				return fmt.Errorf("load device state: %w", err)
-			}
-
-			backend := "system backend"
-			if cmd.Bool(insecureStorageFlagName) {
-				backend = "plain file (--insecure-storage)"
-			}
-
-			fmt.Println("Logged in.")
-			if err == nil && !stateMatchesInvocation(state, cmd) {
-				fmt.Printf(
-					"  Note: stored login state below belongs to %s, not this credential backend; "+
-						"it may not describe these credentials. Run `lfx auth login` to refresh it.\n",
-					stateMismatchReason(state, cmd),
-				)
-			}
-			if state.Environment != "" {
-				env := normalizeEnvironment(state.Environment)
-				fmt.Printf("  %-22s %s\n", "Environment:", env)
-				if audience, err := defaultAudienceForEnvironment(env); err == nil {
-					fmt.Printf("  %-22s %s\n", "Audience:", audience)
-				}
-			}
-			if state.IDPDomain != "" {
-				fmt.Printf("  %-22s %s\n", "IdP domain:", state.IDPDomain)
-			}
-			fmt.Printf("  %-22s %s\n", "Credential backend:", backend)
-			if state.Backend != "" {
-				fmt.Printf("  %-22s %s\n", "Pinned backend:", state.Backend)
-			}
-			if creds.ValidAccessToken() {
-				fmt.Printf("  %-22s %s\n", "Access token expires:", creds.AccessTokenExpiry.Format(time.RFC3339))
-			} else {
-				fmt.Printf("  %-22s %s\n", "Access token:", "expired or not cached (will refresh on next `lfx auth token`)")
-			}
-
-			return nil
+			return runAuthStatus(cmd, os.Stdout)
 		},
 	}
+}
+
+// errAuthStatusStateMismatch is returned by `lfx auth status` when stored
+// credentials exist but the loaded device state belongs to a different
+// credential backend. Scripts must not treat that as a successful match.
+var errAuthStatusStateMismatch = errors.New("stored login state does not belong to this credential backend")
+
+// runAuthStatus implements `lfx auth status`. Credentials and device state
+// are loaded for the invocation's selected backend; mismatched state is
+// reported without presenting the other backend's environment as this
+// login's, and the command exits non-zero.
+func runAuthStatus(cmd *cli.Command, w io.Writer) error {
+	store, creds, found, err := loadStoredCredentials(cmd)
+	if err != nil {
+		return err
+	}
+	if !found {
+		_, err := fmt.Fprintln(w, "Not logged in.")
+		return err
+	}
+
+	state, err := store.LoadDeviceState()
+	if err != nil && !errors.Is(err, credstore.ErrNotFound) {
+		return fmt.Errorf("load device state: %w", err)
+	}
+
+	return writeAuthStatus(w, cmd, creds, state, err)
+}
+
+// writeAuthStatus renders `lfx auth status` for an already-loaded
+// credential set. stateErr is the result of LoadDeviceState
+// (nil, credstore.ErrNotFound, or a real error already handled by the
+// caller). When state is missing or does not match this invocation, the
+// other backend's environment, audience, IdP domain, and pinned backend
+// are omitted and Environment is reported as unknown.
+func writeAuthStatus(w io.Writer, cmd *cli.Command, creds credstore.Credentials, state credstore.DeviceState, stateErr error) error {
+	backend := "system backend"
+	if cmd.Bool(insecureStorageFlagName) {
+		backend = "plain file (--insecure-storage)"
+	}
+
+	if _, err := fmt.Fprintln(w, "Logged in."); err != nil {
+		return err
+	}
+
+	stateFound := stateErr == nil
+	mismatched := stateFound && !stateMatchesInvocation(state, cmd)
+	if mismatched {
+		if _, err := fmt.Fprintf(
+			w,
+			"  Note: stored login state belongs to %s, not this credential backend; "+
+				"environment metadata for these credentials is unknown. Run `lfx auth login` to refresh it.\n",
+			stateMismatchReason(state, cmd),
+		); err != nil {
+			return err
+		}
+	}
+
+	if mismatched || !stateFound {
+		if _, err := fmt.Fprintf(w, "  %-22s %s\n", "Environment:", "unknown"); err != nil {
+			return err
+		}
+	} else {
+		if state.Environment != "" {
+			env := normalizeEnvironment(state.Environment)
+			if _, err := fmt.Fprintf(w, "  %-22s %s\n", "Environment:", env); err != nil {
+				return err
+			}
+			if audience, err := defaultAudienceForEnvironment(env); err == nil {
+				if _, err := fmt.Fprintf(w, "  %-22s %s\n", "Audience:", audience); err != nil {
+					return err
+				}
+			}
+		}
+		if state.IDPDomain != "" {
+			if _, err := fmt.Fprintf(w, "  %-22s %s\n", "IdP domain:", state.IDPDomain); err != nil {
+				return err
+			}
+		}
+	}
+
+	if _, err := fmt.Fprintf(w, "  %-22s %s\n", "Credential backend:", backend); err != nil {
+		return err
+	}
+	if !mismatched && stateFound && state.Backend != "" {
+		if _, err := fmt.Fprintf(w, "  %-22s %s\n", "Pinned backend:", state.Backend); err != nil {
+			return err
+		}
+	}
+	if creds.ValidAccessToken() {
+		if _, err := fmt.Fprintf(w, "  %-22s %s\n", "Access token expires:", creds.AccessTokenExpiry.Format(time.RFC3339)); err != nil {
+			return err
+		}
+	} else {
+		if _, err := fmt.Fprintf(w, "  %-22s %s\n", "Access token:", "expired or not cached (will refresh on next `lfx auth token`)"); err != nil {
+			return err
+		}
+	}
+
+	if mismatched {
+		return fmt.Errorf("%w: belongs to %s", errAuthStatusStateMismatch, stateMismatchReason(state, cmd))
+	}
+	return nil
 }
 
 func newAuthLogoutCommand() *cli.Command {
@@ -589,9 +644,10 @@ func newAuthLogoutCommand() *cli.Command {
 			// --insecure-storage not effectively true). An explicit
 			// selection unambiguously names the store
 			// credStoreFromCommand already opened, so a pinned-state
-			// mismatch there just means state.json describes a
-			// different, untouched backend -- safe to delete this
-			// backend's credentials without also clearing that state.
+			// mismatch there just means the loaded device state
+			// describes a different, untouched backend -- safe to
+			// delete this backend's credentials without also clearing
+			// that state.
 			// Checking the effective values (rather than cmd.IsSet)
 			// matters: --backend= or --insecure-storage=false are
 			// indistinguishable from omitting the flag entirely and
@@ -619,7 +675,7 @@ func newAuthLogoutCommand() *cli.Command {
 				return fmt.Errorf("delete credentials: %w", err)
 			}
 
-			// Only clear state.json when it actually describes this
+			// Only clear device state when it actually describes this
 			// invocation's backend; otherwise it belongs to a different,
 			// still-populated backend and must be left alone.
 			if stateFound && stateMatches {
