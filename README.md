@@ -85,6 +85,14 @@ owner-only mode relies on inherited directory permissions rather than a
 real ACL, since Go's `Chmod(0600)` maps to the read-only attribute there
 rather than restricting access to the current user.
 
+Each credential backend keeps its own login state (environment and IdP
+domain) under the XDG state directory: `state.json` for the default
+system backend, `state-insecure.json` for `--insecure-storage`, and
+`state-<backend>.json` when `--backend` pins a system backend. A
+system-keychain login and an `--insecure-storage` login can therefore
+coexist. `lfx auth status` reports only the state that belongs to the
+selected backend.
+
 ```bash
 lfx auth login --insecure-storage
 lfx auth login --backend=keychain

@@ -10,9 +10,12 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 	"unicode/utf8"
 
 	"github.com/linuxfoundation/lfx-cli/internal/credstore"
@@ -605,6 +608,300 @@ func TestIdPErrorWrapsOtherErrors(t *testing.T) {
 	if want := "refresh access token: dial tcp: connection refused"; err.Error() != want {
 		t.Errorf("idpError = %q, want %q", err.Error(), want)
 	}
+}
+
+func TestWriteAuthStatusMatchingState(t *testing.T) {
+	state := credstore.DeviceState{
+		IDPDomain:   "linuxfoundation-dev.auth0.com",
+		Environment: "development",
+		Insecure:    true,
+	}
+	creds := credstore.Credentials{
+		RefreshToken:      "refresh-token",
+		AccessToken:       "access-token",
+		AccessTokenExpiry: time.Now().Add(time.Hour).Truncate(time.Second),
+	}
+
+	newTestCommand(t, []string{"--insecure-storage"}, func(cmd *cli.Command) {
+		var output bytes.Buffer
+		if err := writeAuthStatus(&output, cmd, creds, state, nil); err != nil {
+			t.Fatalf("writeAuthStatus: %v", err)
+		}
+		got := output.String()
+		for _, want := range []string{
+			"Logged in.",
+			"Environment:",
+			"development",
+			"https://lfx-api.dev.v2.cluster.linuxfound.info/",
+			"IdP domain:",
+			"linuxfoundation-dev.auth0.com",
+			"plain file (--insecure-storage)",
+		} {
+			if !strings.Contains(got, want) {
+				t.Errorf("status output missing %q:\n%s", want, got)
+			}
+		}
+		if strings.Contains(got, "unknown") {
+			t.Errorf("matching status reported unknown environment:\n%s", got)
+		}
+	})
+}
+
+func TestWriteAuthStatusInsecureMismatchOmitsForeignEnvironment(t *testing.T) {
+	// Credentials belong to the system backend, but leftover shared state
+	// describes an --insecure-storage login in development.
+	state := credstore.DeviceState{
+		IDPDomain:   "linuxfoundation-dev.auth0.com",
+		Environment: "development",
+		Insecure:    true,
+	}
+	creds := credstore.Credentials{
+		RefreshToken:      "refresh-token",
+		AccessToken:       "access-token",
+		AccessTokenExpiry: time.Now().Add(time.Hour).Truncate(time.Second),
+	}
+
+	newTestCommand(t, nil, func(cmd *cli.Command) {
+		var output bytes.Buffer
+		err := writeAuthStatus(&output, cmd, creds, state, nil)
+		if err == nil {
+			t.Fatal("writeAuthStatus: got nil error, want mismatch error")
+		}
+		if !errors.Is(err, errAuthStatusStateMismatch) {
+			t.Fatalf("writeAuthStatus error = %v, want errAuthStatusStateMismatch", err)
+		}
+		got := output.String()
+		if !strings.Contains(got, "Logged in.") {
+			t.Errorf("missing Logged in:\n%s", got)
+		}
+		if !strings.Contains(got, "Environment:") || !strings.Contains(got, "unknown") {
+			t.Errorf("mismatch status did not report unknown environment:\n%s", got)
+		}
+		for _, forbidden := range []string{
+			"development",
+			"linuxfoundation-dev.auth0.com",
+			"https://lfx-api.dev.v2.cluster.linuxfound.info/",
+			"IdP domain:",
+			"Audience:",
+		} {
+			if strings.Contains(got, forbidden) {
+				t.Errorf("mismatch status presented foreign field %q:\n%s", forbidden, got)
+			}
+		}
+		if !strings.Contains(got, "system backend") {
+			t.Errorf("missing this invocation's credential backend:\n%s", got)
+		}
+	})
+}
+
+func TestWriteAuthStatusPinnedBackendMismatchOmitsForeignEnvironment(t *testing.T) {
+	state := credstore.DeviceState{
+		IDPDomain:   "sso.linuxfoundation.org",
+		Environment: "production",
+		Backend:     "pass",
+	}
+	creds := credstore.Credentials{RefreshToken: "refresh-token"}
+
+	newTestCommand(t, []string{"--" + backendFlagName + "=secret-service"}, func(cmd *cli.Command) {
+		var output bytes.Buffer
+		err := writeAuthStatus(&output, cmd, creds, state, nil)
+		if !errors.Is(err, errAuthStatusStateMismatch) {
+			t.Fatalf("writeAuthStatus error = %v, want errAuthStatusStateMismatch", err)
+		}
+		got := output.String()
+		if !strings.Contains(got, "unknown") {
+			t.Errorf("mismatch status did not report unknown environment:\n%s", got)
+		}
+		for _, forbidden := range []string{"production", "sso.linuxfoundation.org", "Pinned backend:"} {
+			if strings.Contains(got, forbidden) {
+				t.Errorf("mismatch status presented foreign field %q:\n%s", forbidden, got)
+			}
+		}
+	})
+}
+
+func TestWriteAuthStatusMissingStateReportsUnknownEnvironment(t *testing.T) {
+	creds := credstore.Credentials{RefreshToken: "refresh-token"}
+	newTestCommand(t, []string{"--insecure-storage"}, func(cmd *cli.Command) {
+		var output bytes.Buffer
+		if err := writeAuthStatus(&output, cmd, creds, credstore.DeviceState{}, credstore.ErrNotFound); err != nil {
+			t.Fatalf("writeAuthStatus: %v", err)
+		}
+		got := output.String()
+		if !strings.Contains(got, "unknown") {
+			t.Errorf("missing-state status did not report unknown environment:\n%s", got)
+		}
+	})
+}
+
+func withTempStateHome(t *testing.T) string {
+	t.Helper()
+	stateHome := t.TempDir()
+	t.Setenv("XDG_STATE_HOME", stateHome)
+	dir := filepath.Join(stateHome, "lfx-cli")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	return dir
+}
+
+func runAuthStatusForTest(t *testing.T, args []string) (string, error) {
+	t.Helper()
+	var (
+		output bytes.Buffer
+		runErr error
+	)
+	root := &cli.Command{
+		Name:  "lfx",
+		Flags: CredentialStoreFlags,
+		Commands: []*cli.Command{
+			{
+				Name: "auth",
+				Commands: []*cli.Command{
+					{
+						Name: "status",
+						Action: func(_ context.Context, cmd *cli.Command) error {
+							runErr = runAuthStatus(cmd, &output)
+							return runErr
+						},
+					},
+				},
+			},
+		},
+	}
+	cmdArgs := append([]string{"lfx"}, args...)
+	cmdArgs = append(cmdArgs, "auth", "status")
+	if err := root.Run(context.Background(), cmdArgs); err != nil && runErr == nil {
+		return output.String(), err
+	}
+	return output.String(), runErr
+}
+
+func TestAuthStatusInsecureLoginIgnoresSystemBackendState(t *testing.T) {
+	dir := withTempStateHome(t)
+
+	insecure, err := credstore.New(credstore.Options{Insecure: true, StateDir: dir})
+	if err != nil {
+		t.Fatalf("credstore.New: %v", err)
+	}
+	if err := persistLogin(
+		insecure,
+		credstore.Credentials{RefreshToken: "insecure-refresh"},
+		credstore.DeviceState{
+			IDPDomain:   "linuxfoundation-dev.auth0.com",
+			Environment: "development",
+			Insecure:    true,
+		},
+	); err != nil {
+		t.Fatalf("persistLogin: %v", err)
+	}
+
+	systemState, err := json.MarshalIndent(credstore.DeviceState{
+		IDPDomain:   "sso.linuxfoundation.org",
+		Environment: "production",
+	}, "", "  ")
+	if err != nil {
+		t.Fatalf("marshal system state: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "state.json"), systemState, 0o600); err != nil {
+		t.Fatalf("write system state: %v", err)
+	}
+
+	got, err := runAuthStatusForTest(t, []string{"--insecure-storage"})
+	if err != nil {
+		t.Fatalf("auth status --insecure-storage: %v\n%s", err, got)
+	}
+	if !strings.Contains(got, "development") {
+		t.Errorf("insecure status missing its own environment:\n%s", got)
+	}
+	if strings.Contains(got, "production") || strings.Contains(got, "sso.linuxfoundation.org") {
+		t.Errorf("insecure status presented the system backend environment:\n%s", got)
+	}
+}
+
+func TestAuthStatusSystemLoginDoesNotReportInsecureEnvironment(t *testing.T) {
+	dir := withTempStateHome(t)
+
+	// Simulate the pre-fix leftover: the shared state.json was overwritten
+	// by an --insecure-storage login, while this invocation is the system
+	// backend. Credentials are not loaded from the real keychain; this
+	// test feeds writeAuthStatus the leftover state the system store
+	// would still read from state.json.
+	leftover := credstore.DeviceState{
+		IDPDomain:   "linuxfoundation-dev.auth0.com",
+		Environment: "development",
+		Insecure:    true,
+	}
+	data, err := json.MarshalIndent(leftover, "", "  ")
+	if err != nil {
+		t.Fatalf("marshal leftover state: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "state.json"), data, 0o600); err != nil {
+		t.Fatalf("write leftover state: %v", err)
+	}
+
+	system, err := credstore.New(credstore.Options{StateDir: dir})
+	if err != nil {
+		t.Skipf("system keyring unavailable: %v", err)
+	}
+	state, err := system.LoadDeviceState()
+	if err != nil {
+		t.Fatalf("system LoadDeviceState: %v", err)
+	}
+
+	newTestCommand(t, nil, func(cmd *cli.Command) {
+		var output bytes.Buffer
+		err := writeAuthStatus(&output, cmd, credstore.Credentials{RefreshToken: "system-refresh"}, state, nil)
+		if !errors.Is(err, errAuthStatusStateMismatch) {
+			t.Fatalf("writeAuthStatus error = %v, want mismatch", err)
+		}
+		got := output.String()
+		if strings.Contains(got, "development") || strings.Contains(got, "linuxfoundation-dev.auth0.com") {
+			t.Errorf("system status presented insecure backend environment:\n%s", got)
+		}
+		if !strings.Contains(got, "unknown") {
+			t.Errorf("system status did not report unknown environment:\n%s", got)
+		}
+	})
+}
+
+func TestLoadDeviceStateForBackendUsesNamespacedInsecureState(t *testing.T) {
+	dir := t.TempDir()
+	insecure, err := credstore.New(credstore.Options{Insecure: true, StateDir: dir})
+	if err != nil {
+		t.Fatalf("credstore.New: %v", err)
+	}
+	if err := insecure.SaveDeviceState(credstore.DeviceState{
+		IDPDomain:   "linuxfoundation-dev.auth0.com",
+		Environment: "development",
+		Insecure:    true,
+	}); err != nil {
+		t.Fatalf("SaveDeviceState: %v", err)
+	}
+
+	systemState, err := json.MarshalIndent(credstore.DeviceState{
+		IDPDomain:   "sso.linuxfoundation.org",
+		Environment: "production",
+	}, "", "  ")
+	if err != nil {
+		t.Fatalf("marshal system state: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "state.json"), systemState, 0o600); err != nil {
+		t.Fatalf("write system state: %v", err)
+	}
+
+	newTestCommand(t, []string{"--insecure-storage"}, func(cmd *cli.Command) {
+		state, domain, _, err := loadDeviceStateForBackend(insecure, cmd)
+		if err != nil {
+			t.Fatalf("loadDeviceStateForBackend: %v", err)
+		}
+		if state.Environment != "development" {
+			t.Errorf("environment = %q, want development", state.Environment)
+		}
+		if domain != "linuxfoundation-dev.auth0.com" {
+			t.Errorf("domain = %q, want linuxfoundation-dev.auth0.com", domain)
+		}
+	})
 }
 
 func TestIdPErrorEscapesInvalidUTF8(t *testing.T) {

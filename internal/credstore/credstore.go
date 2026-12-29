@@ -29,7 +29,12 @@
 // Non-sensitive state (environment and IdP domain used at login) is
 // always stored as plain JSON under the XDG state directory
 // (~/.local/state/lfx-cli/ by default), per XDG Base Directory conventions
-// for mutable runtime state.
+// for mutable runtime state. Each credential backend keeps its own state
+// file so a system-keychain login, an --insecure-storage login, and a
+// login pinned with --backend can coexist: state.json for the default
+// (unpinned) system backend, state-insecure.json for --insecure-storage,
+// and state-<backend>.json for a pinned --backend. Reads fall back to a
+// legacy shared state.json when that file still belongs to this backend.
 package credstore
 
 import (
@@ -55,8 +60,15 @@ const serviceName = "lfx-cli"
 const credentialsKey = "credentials"
 
 // stateFileName is the name of the plain-JSON file holding non-secret device
-// state within the state directory.
+// state for the default (unpinned) system credential backend. It is also
+// the legacy shared filename written before state was namespaced per
+// backend; LoadDeviceState still reads it when the namespaced file is
+// missing and the legacy contents belong to this backend.
 const stateFileName = "state.json"
+
+// insecureStateFileName is the namespaced device-state file used when
+// --insecure-storage bypasses the system keychain.
+const insecureStateFileName = "state-insecure.json"
 
 // insecureCredentialsFileName is the name of the plain (unencrypted) JSON
 // file used to store credentials when --insecure-storage bypasses the
@@ -195,12 +207,13 @@ type DeviceState struct {
 	Environment string `json:"environment,omitempty"`
 	// Insecure records whether `--insecure-storage` was passed at login,
 	// i.e. whether Credentials live in the plain-file backend rather than
-	// the system keychain. state.json itself is not namespaced by
-	// backend (both share the same file), so callers must check this
-	// against the invocation's own --insecure-storage flag before trusting
-	// the rest of the state: without that check, logging into one backend
-	// silently overwrites the metadata (env, IdP domain) that the other
-	// backend's still-present credentials depend on.
+	// the system keychain. Device state is namespaced per backend
+	// (state.json vs state-insecure.json), but callers must still check
+	// this against the invocation's own --insecure-storage flag before
+	// trusting the rest of the state: a leftover shared state.json from
+	// before namespacing, or a tampered file, could otherwise mix a
+	// refresh token from one backend with IdP/environment metadata
+	// written for the other.
 	Insecure bool `json:"insecure,omitempty"`
 	// Backend records the keyring.BackendType (e.g. "keychain") pinned via
 	// --backend at login, or "" if the backend was left to
@@ -209,10 +222,11 @@ type DeviceState struct {
 	// *different* system backend across invocations (e.g. Secret Service
 	// is reachable in one shell session but not another, falling back to
 	// pass), so an unpinned login can't be protected against later landing
-	// on a different backend with the same state.json. Once a backend has
-	// been pinned, though, callers must require the same --backend
-	// value on every later command against this state, the same way
-	// Insecure is enforced.
+	// on a different backend. Once a backend has been pinned, though,
+	// callers must require the same --backend value on every later
+	// command against this state, the same way Insecure is enforced.
+	// Pinned logins persist state in state-<backend>.json so they do not
+	// overwrite the unpinned system backend's state.json.
 	Backend string `json:"backend,omitempty"`
 }
 
@@ -228,13 +242,17 @@ type Store interface {
 	// none exist.
 	DeleteCredentials() error
 
-	// SaveDeviceState persists non-sensitive device state as plain JSON.
+	// SaveDeviceState persists non-sensitive device state as plain JSON
+	// in this store's backend-namespaced state file.
 	SaveDeviceState(state DeviceState) error
 	// LoadDeviceState returns the persisted device state, or ErrNotFound if
-	// none has been saved.
+	// none has been saved for this backend. When the namespaced file is
+	// missing, a legacy shared state.json is used only if it belongs to
+	// this backend.
 	LoadDeviceState() (DeviceState, error)
-	// DeleteDeviceState removes any persisted device state. It is a no-op
-	// if none exists.
+	// DeleteDeviceState removes any persisted device state for this
+	// backend. It is a no-op if none exists. A legacy shared state.json
+	// is removed only when it belongs to this backend.
 	DeleteDeviceState() error
 }
 
@@ -274,6 +292,8 @@ type secretsBackend interface {
 type store struct {
 	secrets  secretsBackend
 	stateDir string
+	insecure bool
+	backend  string
 }
 
 // New builds a Store using the given Options.
@@ -317,7 +337,14 @@ func New(opts Options) (Store, error) {
 		secrets = &keyringSecrets{keyring: kr}
 	}
 
-	return &store{secrets: secrets, stateDir: stateDir}, nil
+	backend := opts.Backend
+	if opts.Insecure {
+		// --backend is ignored when --insecure-storage is set; keep the
+		// namespaced state file independent of any unused pin value.
+		backend = ""
+	}
+
+	return &store{secrets: secrets, stateDir: stateDir, insecure: opts.Insecure, backend: backend}, nil
 }
 
 // resolveStateDir determines the directory used for non-secret device state
@@ -400,25 +427,30 @@ func (s *store) DeleteCredentials() error {
 	return s.secrets.Delete()
 }
 
-// SaveDeviceState implements Store.
-func (s *store) SaveDeviceState(state DeviceState) error {
-	data, err := json.MarshalIndent(state, "", "  ")
-	if err != nil {
-		return fmt.Errorf("credstore: marshal device state: %w", err)
+// namespacedStateFileName returns the device-state filename for the given
+// credential backend. The default unpinned system backend keeps the
+// historical state.json name so existing logins continue to work.
+func namespacedStateFileName(insecure bool, backend string) string {
+	if insecure {
+		return insecureStateFileName
 	}
-
-	path := filepath.Join(s.stateDir, stateFileName)
-	if err := writeOwnerOnlyFile(path, data); err != nil {
-		return fmt.Errorf("credstore: write device state: %w", err)
+	if backend != "" {
+		return "state-" + backend + ".json"
 	}
-
-	return nil
+	return stateFileName
 }
 
-// LoadDeviceState implements Store.
-func (s *store) LoadDeviceState() (DeviceState, error) {
-	path := filepath.Join(s.stateDir, stateFileName)
+func (s *store) statePath() string {
+	return filepath.Join(s.stateDir, namespacedStateFileName(s.insecure, s.backend))
+}
 
+func (s *store) legacyStatePath() string {
+	return filepath.Join(s.stateDir, stateFileName)
+}
+
+// readDeviceStateFile loads DeviceState from path, mapping a missing file
+// to ErrNotFound.
+func readDeviceStateFile(path string) (DeviceState, error) {
 	data, err := os.ReadFile(path)
 	if errors.Is(err, os.ErrNotExist) {
 		return DeviceState{}, ErrNotFound
@@ -435,16 +467,127 @@ func (s *store) LoadDeviceState() (DeviceState, error) {
 	return state, nil
 }
 
+// legacyStateReadable reports whether a leftover shared state.json may be
+// used as this store's device state. Insecure storage only adopts a
+// legacy file written with --insecure-storage. A pinned --backend adopts
+// a matching pin, or an unpinned system login (empty Backend) so an
+// existing unpinned session can still be used after the user starts
+// passing --backend. The unpinned system backend only adopts unpinned
+// system state.
+func (s *store) legacyStateReadable(state DeviceState) bool {
+	if s.insecure {
+		return state.Insecure
+	}
+	if state.Insecure {
+		return false
+	}
+	if s.backend != "" {
+		return state.Backend == "" || state.Backend == s.backend
+	}
+	return state.Backend == ""
+}
+
+// legacyStateOwned reports whether a leftover shared state.json belongs
+// exclusively to this store, so Save/Delete may remove it after migrating
+// to the namespaced file. Unlike legacyStateReadable, a pinned backend
+// does not claim unpinned system state: that file may still describe a
+// separate unpinned login whose credentials live in another keyring
+// backend.
+func (s *store) legacyStateOwned(state DeviceState) bool {
+	if s.insecure {
+		return state.Insecure
+	}
+	if state.Insecure {
+		return false
+	}
+	if s.backend != "" {
+		return state.Backend == s.backend
+	}
+	return state.Backend == ""
+}
+
+// removeLegacyStateIfOwned deletes the shared state.json when it belongs
+// exclusively to this store. Missing or unreadable files are left alone
+// so another backend's state is never removed by accident.
+func (s *store) removeLegacyStateIfOwned() error {
+	if s.statePath() == s.legacyStatePath() {
+		return nil
+	}
+
+	state, err := readDeviceStateFile(s.legacyStatePath())
+	if errors.Is(err, ErrNotFound) {
+		return nil
+	}
+	if err != nil {
+		// A corrupt or unreadable legacy file might belong to another
+		// backend; leave it in place.
+		return nil
+	}
+	if !s.legacyStateOwned(state) {
+		return nil
+	}
+
+	if err := os.Remove(s.legacyStatePath()); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("credstore: delete legacy device state: %w", err)
+	}
+	return nil
+}
+
+// SaveDeviceState implements Store.
+func (s *store) SaveDeviceState(state DeviceState) error {
+	data, err := json.MarshalIndent(state, "", "  ")
+	if err != nil {
+		return fmt.Errorf("credstore: marshal device state: %w", err)
+	}
+
+	if err := writeOwnerOnlyFile(s.statePath(), data); err != nil {
+		return fmt.Errorf("credstore: write device state: %w", err)
+	}
+
+	// After writing the namespaced file, drop a legacy shared state.json
+	// that belonged to this backend so later readers cannot pick up the
+	// stale copy.
+	if err := s.removeLegacyStateIfOwned(); err != nil {
+		return err
+	}
+
+	return nil
+}
+
+// LoadDeviceState implements Store.
+func (s *store) LoadDeviceState() (DeviceState, error) {
+	state, err := readDeviceStateFile(s.statePath())
+	if err == nil {
+		return state, nil
+	}
+	if !errors.Is(err, ErrNotFound) {
+		return DeviceState{}, err
+	}
+
+	// Fall back to the pre-namespacing shared state.json only when the
+	// namespaced file is absent and the legacy contents belong here.
+	if s.statePath() == s.legacyStatePath() {
+		return DeviceState{}, ErrNotFound
+	}
+
+	legacy, err := readDeviceStateFile(s.legacyStatePath())
+	if err != nil {
+		return DeviceState{}, err
+	}
+	if !s.legacyStateReadable(legacy) {
+		return DeviceState{}, ErrNotFound
+	}
+	return legacy, nil
+}
+
 // DeleteDeviceState implements Store.
 func (s *store) DeleteDeviceState() error {
-	path := filepath.Join(s.stateDir, stateFileName)
-
-	err := os.Remove(path)
+	err := os.Remove(s.statePath())
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("credstore: delete device state: %w", err)
 	}
 
-	return nil
+	return s.removeLegacyStateIfOwned()
 }
 
 // keyringSecrets is a secretsBackend that stores Credentials in a real
